@@ -8,5 +8,7 @@ if [ -n "${DASHBOARD2_USERNAME:-}" ] && [ -n "${DASHBOARD2_PASSWORD:-}" ]; then
     TO=$(printf '%s:%s' "$DASHBOARD_USERNAME" "$DASHBOARD_PASSWORD" | base64 | tr -d '\n')
     printf '"Basic %s" "Basic %s";\n' "$FROM" "$TO" > /tmp/auth-map.conf
 fi
-nginx -c /dritte/nginx.conf &
+# either process dying must end the container (docker restarts it): envoy's exit ends pid 1's child,
+# nginx's exit TERMs this shell's pid, which is envoy after the exec below
+( nginx -c /dritte/nginx.conf; kill $$ ) &
 exec /bin/sh /docker-entrypoint.sh

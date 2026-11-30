@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """dritte shim: run the upstream cmd, tee its stdout to logli (UDP 5514, RFC5424 + HMAC).
 lossy by design - logli down = lines gone, app unbothered. usage: dritte.py -- <upstream cmd...>"""
-import datetime, hashlib, hmac, os, re, signal, socket, subprocess, sys
+import datetime, hashlib, hmac, os, re, signal, socket, subprocess, sys, threading
 
 APP = os.environ.get("DRITTE_APP", "dritte")
 SECRET = os.environ.get("LOGLI_SECRET", "")
@@ -31,7 +31,19 @@ p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text
 for s in (signal.SIGTERM, signal.SIGINT):
     signal.signal(s, lambda n, f: p.send_signal(n))  # we are pid 1 - docker stop must reach the app
 ship("boot " + " ".join(cmd))
-for line in p.stdout:
-    print(line, end="", flush=True)  # kamal app logs keeps everything
-    ship(line.rstrip("\n"))
-sys.exit(p.wait())
+
+
+def pump():
+    for line in p.stdout:
+        print(line, end="", flush=True)  # kamal app logs keeps everything
+        ship(line.rstrip("\n"))
+
+
+# pump in a thread: a surviving sidecar (nginx) keeps the pipe open after the app dies, so EOF never
+# comes - exit on the app's exit instead, taking the container down so docker restarts it
+t = threading.Thread(target=pump, daemon=True)
+t.start()
+rc = p.wait()
+t.join(2)  # drain the last lines (e.g. a crash backtrace)
+ship(f"exit {rc}")
+sys.exit(rc if rc >= 0 else 128 - rc)
