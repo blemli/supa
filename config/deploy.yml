@@ -13,6 +13,9 @@ servers:
         - api-gw
         - kong
         - envoy
+      # keep docker's dns from forwarding lookups for a rebooting accessory to the host resolver (envoy then rejects replies for ~2min)
+      dns-opt: "ndots:1"
+      dns-search: "."
 
 proxy:
   ssl: true
@@ -25,6 +28,7 @@ registry:
 env:
   clear:
     DASHBOARD_USERNAME: supa@problem.li
+    SUPABASE_PUBLIC_URL: https://supa.problem.li
   secret:
     - ANON_KEY
     - SERVICE_ROLE_KEY
@@ -68,7 +72,6 @@ accessories:
       secret:
         - POSTGRES_PASSWORD
         - PGPASSWORD:POSTGRES_PASSWORD
-        - JWT_SECRET
     files:
       - docker/volumes/db/_supabase.sql:/docker-entrypoint-initdb.d/migrations/97-_supabase.sql:ro
       - docker/volumes/db/realtime.sql:/docker-entrypoint-initdb.d/migrations/99-realtime.sql:ro
@@ -82,11 +85,12 @@ accessories:
       - supa-db-config:/etc/postgresql-custom
 
   meta:
-    image: supabase/postgres-meta:v0.96.6
+    image: supabase/postgres-meta:v0.100.1
     roles:
       - web
     options:
       network-alias: meta
+      init: true
     env:
       clear:
         PG_META_PORT: "8080"
@@ -99,7 +103,7 @@ accessories:
         - CRYPTO_KEY:PG_META_CRYPTO_KEY
 
   auth:
-    image: supabase/gotrue:v2.189.0
+    image: supabase/gotrue:v2.199.0
     roles:
       - web
     options:
@@ -112,6 +116,8 @@ accessories:
         GOTRUE_API_PORT: "9999"
         API_EXTERNAL_URL: https://supa.problem.li/auth/v1
         GOTRUE_DB_DRIVER: postgres
+        GOTRUE_DB_MAX_POOL_SIZE: "10"
+        GOTRUE_DB_MAX_IDLE_POOL_SIZE: "10"
         GOTRUE_SITE_URL: https://supa.problem.li
         GOTRUE_URI_ALLOW_LIST: ""
         GOTRUE_DISABLE_SIGNUP: "false"
@@ -141,7 +147,7 @@ accessories:
         - GOTRUE_SMTP_PASS:SMTP_PASS
 
   rest:
-    image: postgrest/postgrest:v14.12
+    image: postgrest/postgrest:v14.18
     roles:
       - web
     cmd: postgrest
@@ -156,19 +162,21 @@ accessories:
         PGRST_DB_ANON_ROLE: anon
         PGRST_ADMIN_SERVER_PORT: "3001"
         PGRST_ADMIN_SERVER_HOST: localhost
-        PGRST_DB_USE_LEGACY_GUCS: "false"
         PGRST_APP_SETTINGS_JWT_EXP: "3600"
       secret:
         - PGRST_DB_URI
         - PGRST_JWT_SECRET:JWT_JWKS
-        - PGRST_APP_SETTINGS_JWT_SECRET:JWT_SECRET
 
   realtime:
-    image: supabase/realtime:v2.102.3
+    image: supabase/realtime:v2.177.1
     roles:
       - web
+    cmd: /docker-entrypoint.sh /app/bin/server
     options:
-      network-alias: realtime-dev.supabase-realtime
+      entrypoint: /bin/sh
+      network-alias:
+        - realtime                          # envoy cds.yaml
+        - realtime-dev.supabase-realtime    # tenant id is parsed from this name
       health-cmd: "curl -sS -o /dev/null http://localhost:4000 || exit 1"
       health-start-period: "30s"
     env:
@@ -180,7 +188,8 @@ accessories:
         DB_NAME: postgres
         DB_AFTER_CONNECT_QUERY: SET search_path TO _realtime
         ERL_AFLAGS: -proto_dist inet_tcp
-        DNS_NODES: "''"
+        GEN_RPC_SOCKET_IP: 127.0.0.1
+        CLUSTER_STRATEGIES: ""
         RLIMIT_NOFILE: "10000"
         APP_NAME: realtime
         SEED_SELF_HOST: "true"
@@ -193,9 +202,11 @@ accessories:
         - API_JWT_JWKS:JWT_JWKS
         - SECRET_KEY_BASE
         - METRICS_JWT_SECRET:JWT_SECRET
+    files:
+      - docker/volumes/realtime/docker-entrypoint.sh:/docker-entrypoint.sh:ro
 
   imgproxy:
-    image: darthsim/imgproxy:v3.30.1
+    image: ghcr.io/imgproxy/imgproxy:v4.0.25
     roles:
       - web
     options:
@@ -205,14 +216,18 @@ accessories:
       clear:
         IMGPROXY_BIND: ":5001"
         IMGPROXY_LOCAL_FILESYSTEM_ROOT: /
-        IMGPROXY_USE_ETAG: "true"
+        IMGPROXY_USE_ETAG: "false"
         IMGPROXY_AUTO_WEBP: "true"
+        IMGPROXY_JPEG_PROGRESSIVE: "true"
+        IMGPROXY_FORMAT_QUALITY: jpeg=80,avif=62,webp=80
         IMGPROXY_MAX_SRC_RESOLUTION: "16.8"
+        IMGPROXY_MAX_SRC_FILE_SIZE: "52428800"
+        IMGPROXY_MAX_ANIMATION_FRAMES: "150"
     volumes:
       - supa-storage:/var/lib/storage
 
   storage:
-    image: supabase/storage-api:v1.60.4
+    image: supabase/storage-api:v1.98.7
     roles:
       - web
     options:
@@ -221,10 +236,10 @@ accessories:
       health-start-period: "30s"
     env:
       clear:
-        POSTGREST_URL: http://rest:3000
         STORAGE_PUBLIC_URL: https://supa.problem.li
         REQUEST_ALLOW_X_FORWARDED_PATH: "true"
         FILE_SIZE_LIMIT: "52428800"
+        UPLOAD_SIGNED_URL_EXPIRATION_TIME: "7200"
         STORAGE_BACKEND: file
         GLOBAL_S3_BUCKET: supa
         FILE_STORAGE_BACKEND_PATH: /var/lib/storage
@@ -244,12 +259,13 @@ accessories:
       - supa-storage:/var/lib/storage
 
   functions:
-    image: supabase/edge-runtime:v1.74.0
+    image: supabase/edge-runtime:v1.79.2
     roles:
       - web
-    cmd: start --main-service /home/deno/functions/main
+    cmd: start --user-worker-request-idle-timeout 150000 --event-worker /home/deno/functions/main/events --main-service /home/deno/functions/main
     options:
       network-alias: functions
+      memory: 2g   # main/memory-pressure.ts needs a finite limit
     env:
       clear:
         SUPABASE_URL: http://api-gw:8000
@@ -265,17 +281,21 @@ accessories:
         - SUPABASE_DB_URL:FUNCTIONS_DB_URL
     files:
       - docker/volumes/functions/main/index.ts:/home/deno/functions/main/index.ts:ro
+      - docker/volumes/functions/main/logging.ts:/home/deno/functions/main/logging.ts:ro
+      - docker/volumes/functions/main/memory-pressure.ts:/home/deno/functions/main/memory-pressure.ts:ro
+      - docker/volumes/functions/main/events/index.ts:/home/deno/functions/main/events/index.ts:ro
       - docker/volumes/functions/hello/index.ts:/home/deno/functions/hello/index.ts:ro
       - docker/volumes/functions/deno.jsonc:/home/deno/functions/deno.jsonc:ro
     volumes:
       - supa-deno-cache:/root/.cache/deno
 
   studio:
-    image: supabase/studio:2026.08.03-sha-022b374
+    image: supabase/studio:2026.11.30-sha-2135b29
     roles:
       - web
     options:
       network-alias: studio
+      init: true
     env:
       clear:
         HOSTNAME: 0.0.0.0
@@ -304,13 +324,16 @@ accessories:
         - SUPABASE_SECRET_KEY
     files:
       - docker/volumes/functions/main/index.ts:/app/edge-functions/main/index.ts:ro
+      - docker/volumes/functions/main/logging.ts:/app/edge-functions/main/logging.ts:ro
+      - docker/volumes/functions/main/memory-pressure.ts:/app/edge-functions/main/memory-pressure.ts:ro
+      - docker/volumes/functions/main/events/index.ts:/app/edge-functions/main/events/index.ts:ro
       - docker/volumes/functions/hello/index.ts:/app/edge-functions/hello/index.ts:ro
       - docker/volumes/functions/deno.jsonc:/app/edge-functions/deno.jsonc:ro
     directories:
       - snippets:/app/snippets
 
   supavisor:
-    image: supabase/supavisor:2.9.5
+    image: supabase/supavisor:2.10.2
     roles:
       - web
     cmd: "/bin/sh -c '/app/bin/migrate && /app/bin/supavisor eval \"$(cat /etc/pooler/pooler.exs)\" && /app/bin/server'"
