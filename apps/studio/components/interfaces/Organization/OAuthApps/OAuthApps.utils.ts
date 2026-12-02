@@ -1,4 +1,14 @@
+import { OAuthScope } from '@supabase/shared-types/out/constants'
 import { getMcpClientIconSrc } from 'ui-patterns/McpUrlBuilder'
+
+export const hasDirectDatabaseAccess = (scopes: readonly string[]) =>
+  scopes.includes(OAuthScope.DATABASE_TOKEN_ACCESS_READ) ||
+  scopes.includes(OAuthScope.DATABASE_TOKEN_ACCESS_WRITE)
+
+export function getDatabaseTokenAccess(scopes: readonly string[] | undefined) {
+  if (scopes?.includes(OAuthScope.DATABASE_TOKEN_ACCESS_WRITE)) return 'write'
+  if (scopes?.includes(OAuthScope.DATABASE_TOKEN_ACCESS_READ)) return 'read'
+}
 
 export type TrustedOAuthPartner = {
   /** Substrings matched against the requester name (case-insensitive). */
@@ -86,7 +96,11 @@ export function findTrustedPartnerByRedirectUri(
   )
 }
 
-export function findTrustedPartnerByName(name: string): TrustedOAuthPartner | null {
+export function findTrustedPartnerByName(
+  name: string | null | undefined
+): TrustedOAuthPartner | null {
+  if (!name) return null
+
   const searchable = name.toLowerCase()
   return (
     TRUSTED_OAUTH_PARTNERS.find((partner) =>
@@ -154,7 +168,7 @@ export function getOAuthImpersonationWarning({
   name,
   redirectUri,
 }: {
-  name: string
+  name: string | null | undefined
   redirectUri: string | null | undefined
 }): OAuthImpersonationWarning | null {
   const namedPartner = findTrustedPartnerByName(name)
@@ -170,5 +184,24 @@ export function getOAuthImpersonationWarning({
   return {
     brandDisplayName: namedPartner.displayName,
     redirectHost: hostname,
+  }
+}
+
+type SortOrder = 'asc' | 'desc'
+
+export const parseSort = <C extends string>(sort: string): [C, SortOrder] => {
+  return sort.split(':') as [C, SortOrder]
+}
+
+export const toggleSort = <S extends string>(
+  currentSort: S,
+  column: string,
+  setSort: (sort: S) => void
+) => {
+  const [currentColumn, currentOrder] = parseSort(currentSort)
+  if (currentColumn === column) {
+    setSort(`${column}:${currentOrder === 'asc' ? 'desc' : 'asc'}` as S)
+  } else {
+    setSort(`${column}:asc` as S)
   }
 }

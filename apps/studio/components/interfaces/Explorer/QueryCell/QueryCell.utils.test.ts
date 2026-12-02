@@ -6,7 +6,9 @@ import {
   cloneQueryCell,
   DEFAULT_CELL_ROW_LIMIT,
   getCellDisplay,
+  setCellRowLimit,
   setCellSql,
+  shouldInvalidateResultOnSourceChange,
   toQueryModel,
 } from './QueryCell.utils'
 import { type ChartConfig, type QueryCell } from '@/data/content/notebooks/notebook-schema'
@@ -15,7 +17,7 @@ import { untrustedLogSql } from '@/data/logs/safe-analytics-sql'
 const CHART: ChartConfig = {
   type: 'bar',
   x_column: 'day',
-  y_columns: ['signups'],
+  y_series: ['signups'],
   cumulative: false,
   scale: 'linear',
   show_labels: true,
@@ -23,7 +25,7 @@ const CHART: ChartConfig = {
 
 const DATABASE_CELL: QueryCell = {
   _tag: 'database_cell',
-  id: 'cell-1',
+  _id: 'cell-1',
   title: 'Signups',
   view: 'chart',
   chart: CHART,
@@ -34,7 +36,7 @@ const DATABASE_CELL: QueryCell = {
 
 const LOG_CELL: QueryCell = {
   _tag: 'log_cell',
-  id: 'cell-2',
+  _id: 'cell-2',
   title: 'Edge errors',
   view: 'table',
   chart: CHART,
@@ -65,7 +67,7 @@ describe('changeCellSource', () => {
 
     expect(next).toEqual({
       _tag: 'log_cell',
-      id: 'cell-1',
+      _id: 'cell-1',
       title: 'Signups',
       view: 'chart',
       chart: CHART,
@@ -79,7 +81,7 @@ describe('changeCellSource', () => {
 
     expect(next).toEqual({
       _tag: 'database_cell',
-      id: 'cell-2',
+      _id: 'cell-2',
       title: 'Edge errors',
       view: 'table',
       chart: CHART,
@@ -109,6 +111,45 @@ describe('changeCellSource', () => {
   })
 })
 
+describe('shouldInvalidateResultOnSourceChange', () => {
+  it.each<[string, QueryCell, Parameters<typeof shouldInvalidateResultOnSourceChange>[1], boolean]>(
+    [
+      [
+        'invalidates when the backend changes from database to logs',
+        DATABASE_CELL,
+        { _tag: 'logs', time_range: { _tag: 'relative_time_range', unit: 'hour', amount: 1 } },
+        true,
+      ],
+      [
+        'invalidates when the backend changes from logs to database',
+        LOG_CELL,
+        { _tag: 'database', database_identifier: undefined },
+        true,
+      ],
+      [
+        'invalidates a log cell result when the time range changes',
+        LOG_CELL,
+        { _tag: 'logs', time_range: { _tag: 'relative_time_range', unit: 'day', amount: 7 } },
+        true,
+      ],
+      [
+        'keeps a log cell result when the time range is unchanged',
+        LOG_CELL,
+        { _tag: 'logs', time_range: { _tag: 'relative_time_range', unit: 'hour', amount: 1 } },
+        false,
+      ],
+      [
+        'keeps a database cell result when only the connected database changes',
+        DATABASE_CELL,
+        { _tag: 'database', database_identifier: 'replica-2' },
+        false,
+      ],
+    ]
+  )('%s', (_, cell, source, expected) => {
+    expect(shouldInvalidateResultOnSourceChange(cell, source)).toBe(expected)
+  })
+})
+
 describe('setCellSql', () => {
   it('writes the text back onto a database cell without touching its source', () => {
     expect(setCellSql(DATABASE_CELL, 'select 1')).toEqual({
@@ -122,12 +163,22 @@ describe('setCellSql', () => {
   })
 })
 
+describe('setCellRowLimit', () => {
+  it('writes the row limit onto a database cell without touching its query', () => {
+    expect(setCellRowLimit(DATABASE_CELL, 500)).toEqual({ ...DATABASE_CELL, row_limit: 500 })
+  })
+
+  it('leaves a log cell unchanged, since it has no row limit concept', () => {
+    expect(setCellRowLimit(LOG_CELL, 500)).toEqual(LOG_CELL)
+  })
+})
+
 describe('cloneQueryCell', () => {
   it('copies the chart series array rather than aliasing it', () => {
     const clone = cloneQueryCell(DATABASE_CELL)
 
     expect(clone).toEqual(DATABASE_CELL)
-    expect(clone.chart?.y_columns).not.toBe(DATABASE_CELL.chart?.y_columns)
+    expect(clone.chart?.y_series).not.toBe(DATABASE_CELL.chart?.y_series)
   })
 })
 

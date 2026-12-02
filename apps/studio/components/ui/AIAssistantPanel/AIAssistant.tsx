@@ -1,12 +1,20 @@
 import type { UIMessage as MessageType } from '@ai-sdk/react'
+import { useLocation, useNavigate } from '@tanstack/react-router'
 import { useParams } from 'common/hooks'
-import { useRouter } from 'next/router'
-import { useEffect } from 'react'
+import { useEffect, useEffectEvent } from 'react'
+import { toast } from 'sonner'
 
 import { AIAssistantHeader } from './AIAssistantHeader'
 import { AssistantChat } from './AssistantChat'
 import { resolveSnippetSource } from '@/components/interfaces/SQLEditor/querySource'
+import {
+  ASSISTANT_HANDOFF_QUERY_PARAM,
+  buildSupportAssistantPrompt,
+  consumeAssistantHandoff,
+} from '@/components/interfaces/Support/SupportAssistant.utils'
 import { SIDEBAR_KEYS } from '@/components/layouts/ProjectLayout/LayoutSidebar/LayoutSidebarProvider'
+import { useRoutePattern } from '@/hooks/misc/useRoutePattern'
+import type { SearchRecord } from '@/lib/router-search-params'
 import { useAiAssistantState, useAiAssistantStateSnapshot } from '@/state/ai-assistant-state'
 import type { SqlSnippet } from '@/state/ai-assistant-state'
 import { SHORTCUT_IDS } from '@/state/shortcuts/registry'
@@ -28,8 +36,12 @@ const isSameSnippet = (snippet: SqlSnippet, currentQuery: CurrentQuerySnippet) =
   snippet.source === currentQuery.source
 
 export const AIAssistant = ({ className }: AIAssistantProps) => {
-  const router = useRouter()
-  const { id: entityId, source: sourceParam } = useParams()
+  const navigate = useNavigate()
+  const routePattern = useRoutePattern()
+  const handoffToken = useLocation({
+    select: (location) => (location.search as SearchRecord)[ASSISTANT_HANDOFF_QUERY_PARAM],
+  })
+  const { id: entityId, source: sourceParam, ref: routeRef } = useParams()
   const snap = useAiAssistantStateSnapshot()
   const state = useAiAssistantState()
   const { snippets } = useSqlEditorV2StateSnapshot()
@@ -42,12 +54,82 @@ export const AIAssistant = ({ className }: AIAssistantProps) => {
     enabled: shortcutsEnabled,
   })
 
-  const isInSQLEditor = router.pathname.includes('/sql/[id]')
+  const isInSQLEditor = routePattern.includes('/sql/$id')
   const snippet = snippets[entityId ?? '']
   const snippetContent = snippet?.snippet?.content?.unchecked_sql
   const openSnippetSource = isInSQLEditor
     ? resolveSnippetSource(snippet?.snippet, sourceParam)
     : undefined
+
+  const processAssistantHandoff = useEffectEvent((handoffToken: string) => {
+    const request = consumeAssistantHandoff(handoffToken)
+
+    // A handoff link binds its target project to `request.projectRef`. Reject (and still
+    // clean up) any handoff that ends up on a different project's page — a stale link, or
+    // one edited/replayed by hand — rather than creating a chat tagged with the wrong project.
+    if (request && request.projectRef === routeRef) {
+      const newChatId = state.newChat({
+        name: 'Support request',
+        initialMessage: buildSupportAssistantPrompt(request),
+      })
+
+      const chat = state.chats[newChatId]
+      if (chat) {
+        chat.supportMetadata = {
+          subject: request.subject,
+          category: request.category,
+          severity: request.severity,
+          organizationSlug: request.organizationSlug,
+          projectRef: request.projectRef,
+          library: request.library,
+          affectedServices: request.affectedServices,
+          allowSupportAccess: request.allowSupportAccess,
+          frontConversationId: request.frontConversationId,
+          threadRef: request.threadRef,
+          isSupportChat: true,
+          lifecycleStatus: 'bot_active',
+          lastSyncedMessageCount: 0,
+          isSyncing: false,
+          isLifecycleSyncing: false,
+        }
+
+        void import('@/state/ai-chat-front-sync')
+          .then(({ syncSupportChatToFront }) => syncSupportChatToFront(newChatId, state))
+          .catch(() => {})
+      }
+
+      state.selectChat(newChatId)
+    } else {
+      // The token didn't resolve (e.g. the link was opened in a new tab, so this tab's
+      // sessionStorage never had it) or belonged to a different project. Start a new chat
+      // rather than silently leaving whichever chat happened to be active for this project —
+      // landing on an unrelated older conversation with no indication anything went wrong
+      // is worse than an empty one.
+      state.newChat()
+      toast.error("Couldn't load your ticket context here — started a new chat instead.")
+    }
+
+    void navigate({
+      to: '.',
+      search: (prev: Record<string, unknown>) => {
+        const { [ASSISTANT_HANDOFF_QUERY_PARAM]: _handledParam, ...restSearch } = prev
+        return restSearch
+      },
+      replace: true,
+    })
+  })
+
+  // Picks up a support chat handed off from an org-level support page. Waits for
+  // `isInitialized` since the assistant state's IndexedDB restore overwrites
+  // `state.chats`/`activeChatId` wholesale once it resolves, which would wipe out a chat
+  // created here if this ran first.
+  useEffect(() => {
+    if (!snap.isInitialized) return
+
+    if (typeof handoffToken !== 'string') return
+
+    processAssistantHandoff(handoffToken)
+  }, [snap.isInitialized, handoffToken])
 
   useEffect(() => {
     if (!shortcutsEnabled || !isInSQLEditor || !snippetContent) return
